@@ -16,6 +16,19 @@ wallpaper is available in a local Steam library. Choose **Off** to return to the
 manual wallpaper and its randomization settings. In shared wallpaper mode, the
 profile comes from the auto-detected installation for all screens.
 
+**Playlists** group wallpapers by theme. On the **Wallpapers** tab, choose a playlist in the
+**Playlist** box (or press **Add wallpapers** on the **Playlists** tab), then click wallpapers to
+add or remove them; press **Done** to go back to choosing a wallpaper. On the **Playlists** tab,
+choose whether a playlist plays in order or shuffled and how often it changes. **Play** and
+**Stop** take effect immediately; other playlist edits are saved with **Apply**. Shuffle shows every
+wallpaper once before repeating. A wallpaper you pick yourself while a playlist plays stays for a
+full interval. While the settings are open, the **Wallpapers** tab follows the wallpaper the
+playlist shows, so its options (such as the display mode) change that wallpaper. Playlists are
+shared by all screens, and each screen plays its own (in shared wallpaper mode, one plays
+everywhere). The import button copies your Wallpaper Engine playlists. A playing playlist replaces
+the randomizer, and **Follow Wallpaper Engine** overrides both. Wallpapers you no longer have
+installed are skipped.
+
 ## Hyprland and Omarchy
 
 The [`hyprland/`](hyprland/README.md) directory contains a separate host that shows web wallpapers
@@ -153,6 +166,9 @@ After installing via any method:
 1. Right-click the desktop → **Configure Desktop and Wallpaper...**
 2. Open the **Wallpaper Type** dropdown and select **Wallpaper Engine for KDE**
 3. Your subscribed Workshop wallpapers appear in the list — select one and click **Apply**
+
+A wallpaper's own options in the details panel (display mode, audio, speed and its properties) take
+effect as soon as you change them, without **Apply**.
 
 The Steam library is detected automatically, including Flatpak and Snap installs and libraries on
 other drives. Wallpapers from every library are listed together. Use the folder button on the

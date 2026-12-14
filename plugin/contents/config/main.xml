@@ -74,6 +74,10 @@
       <label>Randomize every X minutes</label>
       <default>false</default>
     </entry>
+    <entry name="ActivePlaylist" type="String">
+      <label>Id of the playlist this screen plays, empty for none</label>
+      <default></default>
+    </entry>
     <entry name="NoRandomWhilePaused" type="Bool">
       <label>Prevent randomization while wallpapers are paused</label>
       <default>false</default>

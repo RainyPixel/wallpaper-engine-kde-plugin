@@ -39,6 +39,12 @@ Item {
 
     property int countNoFilter: 0
 
+    // Looks a wallpaper up among everything installed, ignoring the filters.
+    function findByWorkshopId(workshopid) {
+        if (!workshopid) return null;
+        return folderWorker.model.find(el => el.workshopid === workshopid) || null;
+    }
+
     property var playlists: {}
     property var folderModels: []
 

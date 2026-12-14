@@ -4,6 +4,8 @@ import QtQuick.Window
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 
+import "js/playlists.mjs" as Playlists
+
 WallpaperItem {
 Rectangle {
     id: background
@@ -50,8 +52,21 @@ Rectangle {
     property bool   mirrorScene: wallpaper.configuration.MirrorScene
     property bool   spanScreens: effCfg("SpanScreens", wallpaper.configuration.SpanScreens)
 
-    property bool   randomizeWallpaper: !followSteamUser
+    property bool   randomizeWallpaper: !followSteamUser && !activePlaylist
         && effCfg("RandomizeWallpaper", wallpaper.configuration.RandomizeWallpaper)
+
+    // Themed playlists: the list is shared by every screen through the global
+    // config, each screen (or Global Mode) picks which one plays. A playing
+    // playlist replaces the randomizer; following Wallpaper Engine wins over both.
+    readonly property var playlists: {
+        background.globalRev;
+        return Playlists.normalize(globalCfg.get("Playlists", []));
+    }
+    readonly property string activePlaylistId: followSteamUser ? ""
+        : effCfg("ActivePlaylist", wallpaper.configuration.ActivePlaylist)
+    readonly property var activePlaylist: Playlists.find(playlists, activePlaylistId)
+    // shuffle round state, kept in memory only
+    property var playlistPlayed: []
     property bool   noRandomWhilePaused: effCfg("NoRandomWhilePaused", wallpaper.configuration.NoRandomWhilePaused)
     property bool   mouseInput: wallpaper.configuration.MouseInput
     property bool   mpvStats: wallpaper.configuration.MpvStats
@@ -283,7 +298,8 @@ Rectangle {
     }
     WallpaperListModel {
         id: wpListModel
-        enabled: background.randomizeWallpaper
+        enabled: background.randomizeWallpaper || Boolean(background.activePlaylist)
+        onModelRefreshed: background.startPlaylistIfPending()
         // Detection already resolved and deduplicated every library; the
         // string-built dirs are the fallback for a tree it does not know.
         workshopDirs: background.steamDetect.projectDirs.length
@@ -338,12 +354,86 @@ Rectangle {
             if(wpListModel.model.count === 0) return;
 
             const i = Math.floor(Math.random() * wpListModel.model.count);
-            const model = wpListModel.model.get(i);
-            const source = Common.packWallpaperSource(model);
-            if(globalCfg.enabled)
-                globalCfg.setBatch({ "WallpaperSource": source, "WallpaperWorkShopId": model.workshopid });
-            else
-                wpListModel.applyWallpaperBySource(source, model.workshopid);
+            background.applyChoice(wpListModel.model.get(i));
+        }
+    }
+
+    function applyChoice(model) {
+        const source = Common.packWallpaperSource(model);
+        if(globalCfg.enabled)
+            globalCfg.setBatch({ "WallpaperSource": source, "WallpaperWorkShopId": model.workshopid });
+        else
+            wpListModel.applyWallpaperBySource(source, model.workshopid);
+    }
+
+    // Shows the next playlist wallpaper. With keepCurrent (the playlist just
+    // started) the current wallpaper stays if it belongs to the playlist, so a
+    // restart doesn't skip ahead. A wallpaper picked by hand stays up until the
+    // next interval; in-order playback then resumes after the last playlist item.
+    function playlistStep(keepCurrent) {
+        const playlist = background.activePlaylist;
+        if(!playlist) return;
+        if(!keepCurrent && background.noRandomWhilePaused && !background.ok) return;
+        if(globalCfg.enabled && !syncBus.isPrimary) return;
+        const current = background.workshopid;
+        const available = id => Boolean(wpListModel.findByWorkshopId(id));
+        if(keepCurrent && playlist.items.includes(current) && available(current)) return;
+        const from = playlist.items.includes(current) ? current : background.playlistCursor;
+        const pick = Playlists.next(playlist, from, available, background.playlistPlayed);
+        background.playlistPlayed = pick.played;
+        if(!pick.id) return;
+        background.playlistCursor = pick.id;
+        if(pick.id !== current)
+            background.applyChoice(wpListModel.findByWorkshopId(pick.id));
+    }
+    // The id (per-screen KConfig) and the list (global config) can arrive in either
+    // order, so this follows the resolved playlist. It changes only when a playlist
+    // starts or stops: edits and rescans never override a wallpaper the user picked.
+    readonly property string playingPlaylistId: activePlaylist ? activePlaylist.id : ""
+    property string playlistCursor: ""
+    property bool   playlistStartPending: false
+    // Component.onCompleted calls this too, because change handlers skip the
+    // initial value: a playlist that was already active must start after login.
+    onPlayingPlaylistIdChanged: startPlaylist()
+    function startPlaylist() {
+        background.playlistPlayed = [];
+        background.playlistCursor = "";
+        background.playlistStartPending = Boolean(background.playingPlaylistId);
+        background.startPlaylistIfPending();
+    }
+    // At login, a playlist that doesn't contain the saved wallpaper replaces it as
+    // soon as the wallpaper scan is done, so the saved one isn't loaded first.
+    // The timer still loads it if the scan stalls.
+    Timer {
+        id: deferredFirstLoad
+        interval: 5000
+        onTriggered: background.applySource()
+    }
+    function startPlaylistIfPending() {
+        if(!background.playlistStartPending) return;
+        if(wpListModel.countNoFilter === 0) return; // wait for the wallpaper scan
+        background.playlistStartPending = false;
+        background.playlistStep(true);
+        if(deferredFirstLoad.running) {
+            deferredFirstLoad.stop();
+            Qt.callLater(background.applySource); // after the pick reaches the config
+        }
+    }
+    // A wallpaper picked by hand while a playlist plays gets a full interval.
+    onWorkshopidChanged: {
+        if(background.activePlaylist && background.workshopid
+                && background.workshopid !== background.playlistCursor) {
+            playlistTimer.restart();
+        }
+    }
+    Timer {
+        id: playlistTimer
+        running: Boolean(background.activePlaylist)
+        interval: (background.activePlaylist ? background.activePlaylist.interval
+                                             : Playlists.DefaultInterval) * 60 * 1000
+        repeat: true
+        onTriggered: {
+            if(wpListModel.countNoFilter > 0) background.playlistStep(false);
         }
     }
 
@@ -488,8 +578,12 @@ Rectangle {
     }
 
     Component.onCompleted: {
-        // load first backend
-        applySource();
+        // load first backend, unless an active playlist is about to replace it
+        const playlist = background.activePlaylist;
+        if(playlist && playlist.items.length > 0 && !playlist.items.includes(background.workshopid))
+            deferredFirstLoad.start();
+        else
+            applySource();
 
         // background signal connect
         background.videoBackendChanged.connect(loadBackend);
@@ -499,6 +593,7 @@ Rectangle {
         background.steamAssetsChanged.connect(scheduleSourceChange);
 
         lauchPauseTimer.start();
+        startPlaylist();
     }
 }
 }

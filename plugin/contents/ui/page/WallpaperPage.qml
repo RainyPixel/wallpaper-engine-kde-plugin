@@ -1025,7 +1025,11 @@ RowLayout {
                     horizontalAlignment: Text.AlignLeft
                     readOnly: true
 
-                    onLinkActivated: Qt.openUrlExternally(link)
+                    // The description is written by the wallpaper's author: open web links
+                    // only, never file: or other app handlers (steam://, custom schemes).
+                    onLinkActivated: link => {
+                        if (/^https?:\/\//i.test(link)) Qt.openUrlExternally(link);
+                    }
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor

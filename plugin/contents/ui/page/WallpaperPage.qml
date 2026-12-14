@@ -4,6 +4,7 @@ import QtQuick.Controls 2.3 as QQC
 import QtQuick.Window 2.0 // for Screen
 import QtQuick.Dialogs
 import QtQuick.Layouts 1.5
+import QtQml.Models
 
 import ".."
 import "../components"
@@ -11,6 +12,7 @@ import "../components"
 import "../js/utils.mjs" as Utils
 import "../js/wallpaper-config.mjs" as WallpaperConfig
 import "../js/bbcode.mjs" as BBCode
+import "../js/playlists.mjs" as Playlists
 
 import org.kde.plasma.core 2.0 as PlasmaCore
 import org.kde.plasma.components 3.0 as PlasmaComponents
@@ -40,7 +42,83 @@ RowLayout {
     Kirigami.Theme.inherit: true
 
     function saveConfig() {
-        return right_opts.save_changes();
+        return applyOptionsNow();
+    }
+
+    // Per-wallpaper options (display, audio, speed) apply as soon as they change,
+    // like Play: written right away, then the running wallpaper re-reads them.
+    // The short delay keeps spin boxes from writing on every step.
+    Timer {
+        id: applyOptionsTimer
+        interval: 300
+        onTriggered: wallpaperPage.applyOptionsNow()
+    }
+    function applyOptionsNow() {
+        applyOptionsTimer.stop();
+        const pending = right_opts.has_pending();
+        const saved = right_opts.save_changes(); // the files are written before this returns
+        if (pending) root.notifyWallpaperOptions();
+        return saved;
+    }
+    // closing the settings right after a change still keeps it; the panel may
+    // already be gone when the dialog is torn down
+    Component.onDestruction: {
+        if (!applyOptionsTimer.running) return;
+        try {
+            applyOptionsNow();
+        } catch (error) {
+            console.warn("Wallpaper options not saved on close:", error);
+        }
+    }
+
+    // Moves the grid selection (and the details panel) to a wallpaper without
+    // choosing it; used to follow what a playlist shows.
+    function showWallpaper(workshopid) {
+        if (editPlaylist || !picViewLoader.item) return;
+        picViewLoader.item.selectWorkshopId(workshopid);
+    }
+
+    // Playlist picking mode: with a playlist chosen, clicking a wallpaper adds
+    // it to (or removes it from) that playlist instead of setting it.
+    property string editPlaylistId: ""
+    readonly property var editPlaylist: Playlists.find(root.playlists, editPlaylistId)
+    function inEditPlaylist(workshopid) {
+        return Boolean(editPlaylist) && editPlaylist.items.includes(workshopid);
+    }
+    function syncEditPlaylistBox() {
+        editPlaylistBox.currentIndex = editPlaylist
+            ? root.playlists.findIndex(p => p.id === editPlaylist.id) + 1 : 0;
+    }
+    onEditPlaylistChanged: syncEditPlaylistBox()
+
+    // "Add to playlist" menu, shared by the grid and the details panel
+    function showPlaylistMenu(workshopid) {
+        playlistMenu.workshopid = workshopid;
+        playlistMenu.popup();
+    }
+    QQC.Menu {
+        id: playlistMenu
+        property string workshopid: ""
+        Instantiator {
+            model: root.playlists
+            delegate: QQC.MenuItem {
+                text: modelData.name
+                checkable: true
+                checked: modelData.items.includes(playlistMenu.workshopid)
+                onTriggered: root.setPlaylists(
+                    Playlists.toggleItem(root.playlists, modelData.id, playlistMenu.workshopid))
+            }
+            onObjectAdded: (index, object) => playlistMenu.insertItem(index, object)
+            onObjectRemoved: (index, object) => playlistMenu.removeItem(object)
+        }
+        QQC.MenuSeparator {
+            visible: root.playlists.length > 0
+        }
+        QQC.MenuItem {
+            text: "New playlist…"
+            icon.name: "list-add"
+            onTriggered: root.promptNewPlaylist([playlistMenu.workshopid])
+        }
     }
     
     Control {
@@ -164,6 +242,51 @@ RowLayout {
                 }
             }
 
+            RowLayout {
+                id: playlistPickRow
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.smallSpacing
+                Layout.rightMargin: Kirigami.Units.smallSpacing
+
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: implicitWidth
+                    source: "view-media-playlist"
+                }
+                Label { text: "Playlist:" }
+                QQC.ComboBox {
+                    id: editPlaylistBox
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 12
+                    model: ["Off", ...root.playlists.map(p => p.name)]
+                    onModelChanged: wallpaperPage.syncEditPlaylistBox()
+                    onActivated: index => {
+                        wallpaperPage.editPlaylistId = index > 0 ? root.playlists[index - 1].id : "";
+                    }
+                }
+                ToolButton {
+                    icon.name: "list-add"
+                    display: AbstractButton.IconOnly
+                    text: "New playlist"
+                    ToolTip.text: text
+                    ToolTip.visible: hovered
+                    onClicked: root.promptNewPlaylist([], id => { wallpaperPage.editPlaylistId = id; })
+                }
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    opacity: 0.7
+                    text: wallpaperPage.editPlaylist
+                        ? `Click wallpapers to add or remove them · ${wallpaperPage.editPlaylist.items.length} in “${wallpaperPage.editPlaylist.name}”`
+                        : "Choose a playlist to add wallpapers by clicking them"
+                }
+                Button {
+                    visible: Boolean(wallpaperPage.editPlaylist)
+                    text: "Done"
+                    icon.name: "dialog-ok-apply"
+                    onClicked: wallpaperPage.editPlaylistId = ""
+                }
+            }
+
             Loader {
                 id: picViewLoader
                 Layout.fillWidth: true
@@ -230,6 +353,11 @@ RowLayout {
                                 onTriggered: picViewLoader.item.toggleFavor(model, index)
                             },
                             Kirigami.Action {
+                                icon.name: "view-media-playlist"
+                                tooltip: "Add to playlist"
+                                onTriggered: wallpaperPage.showPlaylistMenu(workshopid)
+                            },
+                            Kirigami.Action {
                                 icon.name: "folder-remote-symbolic"
                                 tooltip: "Open Workshop Link"
                                 enabled: workshopid.match(Common.regex_workshop_online)
@@ -256,9 +384,34 @@ RowLayout {
                                 asynchronous: true
                                 smooth: true
                                 visible: Boolean(preview)
+                                opacity: wallpaperPage.editPlaylist && !inPlaylist ? 0.45 : 1
+                            }
+                            Kirigami.Icon {
+                                anchors.top: parent.top
+                                anchors.right: parent.right
+                                anchors.margins: Kirigami.Units.smallSpacing
+                                width: Kirigami.Units.iconSizes.medium
+                                height: width
+                                source: "checkmark"
+                                visible: inPlaylist
+                                Rectangle {
+                                    anchors.fill: parent
+                                    anchors.margins: -2
+                                    z: -1
+                                    radius: width / 2
+                                    color: Kirigami.Theme.highlightColor
+                                }
                             }
                         }
+                        readonly property bool inPlaylist: wallpaperPage.inEditPlaylist(workshopid)
                         onClicked: {
+                            if (wallpaperPage.editPlaylist) {
+                                // picking mode: toggle membership, keep the wallpaper as it is
+                                root.setPlaylists(Playlists.toggleItem(
+                                    root.playlists, wallpaperPage.editPlaylist.id, workshopid));
+                                view.currentIndex = index;
+                                return;
+                            }
                             cfg_WallpaperSource = Common.packWallpaperSource(model);
                             cfg_WallpaperWorkShopId = workshopid;
                             view.currentIndex = index;
@@ -266,6 +419,17 @@ RowLayout {
                     }
 
      
+                    function selectWorkshopId(workshopid) {
+                        const model = view.model;
+                        for (let i = 0; i < model.count; i++) {
+                            if (model.get(i).workshopid === workshopid) {
+                                view.currentIndex = i;
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+
                     function backtoBegin() {
                         view.model = defaultModel
                         //view.positionViewAtBeginning();
@@ -461,6 +625,12 @@ RowLayout {
                                 onTriggered: picViewLoader.item.toggleFavor(right_content.wpmodel)
                             },
                             Kirigami.Action {
+                                icon.name: "view-media-playlist"
+                                tooltip: "Add to playlist"
+                                enabled: Boolean(right_content.wpmodel.workshopid)
+                                onTriggered: wallpaperPage.showPlaylistMenu(right_content.wpmodel.workshopid)
+                            },
+                            Kirigami.Action {
                                 icon.name: "emblem-symbolic-link"
                                 tooltip: "Open Workshop Link"
                                 enabled: right_content.wpmodel.workshopid.match(Common.regex_workshop_online)
@@ -494,6 +664,8 @@ RowLayout {
                             var playlist = playlists.get(i);
                             if(playlist != null) { _model.append(playlists.get(i)); }
                         }
+                        for(const name of Playlists.playlistsOf(root.playlists, wpmodel.workshopid))
+                            _model.append({key: name});
                         _model.append({key: wpmodel.contentrating});
                         return true;
                     }
@@ -597,7 +769,6 @@ RowLayout {
                         });
                     }
                     function set_config(key, val) {
-                        console.log("set_config called, key:", key, "val:", val, "workshopid:", workshopid);
                         if(!key || !workshopid) return;
 
                         if (!config_changes[workshopid])
@@ -605,15 +776,16 @@ RowLayout {
                         config_changes[workshopid][key] = val;
 
                         this.config_changesChanged();
-                        console.log("set_config: cfg_PerOptChanged before:", cfg_PerOptChanged);
-                        cfg_PerOptChanged++;
-                        console.log("set_config: cfg_PerOptChanged after:", cfg_PerOptChanged);
+                        applyOptionsTimer.restart();
                     }
                     function reset_config() {
                         config_resets.add(workshopid);
                         delete config_changes[workshopid];
                         config = {}
-                        cfg_PerOptChanged++;
+                        applyOptionsTimer.restart();
+                    }
+                    function has_pending() {
+                        return Object.keys(config_changes).length > 0 || config_resets.size > 0;
                     }
                     function in_config_changes(key) {
                         return config_changes.hasOwnProperty(workshopid) && config_changes[workshopid].hasOwnProperty(key);
@@ -839,7 +1011,7 @@ RowLayout {
                         const userPropsConfig = {};
                         userPropsConfig['user_props'] = Object.assign({}, propConfig['user_props'] || {}, propChanges);
                         pyext.write_wallpaper_config(workshopid, userPropsConfig).then(() => {
-                            cfg_PerOptChanged++;
+                            root.notifyWallpaperOptions();
                         }).catch(error => wallpaperPage.showPersistenceError(error));
                     }
 
@@ -858,7 +1030,7 @@ RowLayout {
                                 propChanges = {};
                                 propConfig = {};
                             }
-                            cfg_PerOptChanged++;
+                            root.notifyWallpaperOptions();
                         }).catch(error => wallpaperPage.showPersistenceError(error));
                     }
 

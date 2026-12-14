@@ -110,7 +110,7 @@ inline bool parse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessa
     if (! shader.parse(&resource, default_ver, false, emsg)) {
         std::string tmp_name = logToTmpfileWithSha1(unit.src, "%s", unit.src.c_str());
         LOG_INFO("--- shader compile failed ---");
-        LOG_ERROR("shader source is at %s", tmp_name.c_str());
+        if (! tmp_name.empty()) LOG_ERROR("shader source is at %s", tmp_name.c_str());
         LOG_ERROR("glslang(parse): %s", shader.getInfoLog());
         LOG_INFO("--- end ---");
         return false;

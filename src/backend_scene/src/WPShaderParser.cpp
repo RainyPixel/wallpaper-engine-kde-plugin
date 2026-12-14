@@ -876,22 +876,36 @@ inline std::string FixImplicitConversions(const std::string& src, ShaderType sta
         const auto vec3_vars = collect("vec3");
         const auto vec4_vars = collect("vec4");
 
-        auto fixTrunc = [&result](const std::set<std::string>& dst,
-                                  const std::set<std::string>& src,
-                                  const char*                  swizzle) {
-            for (const auto& d : dst) {
-                for (const auto& s : src) {
-                    if (d == s) continue;
-                    std::regex re("\\b(" + d + ")\\s*=\\s*(" + s + ")\\s*;");
-                    result =
-                        std::regex_replace(result, re, "$1 = $2." + std::string(swizzle) + ";");
-                }
+        // One pass over every "a = b;" statement. A regex per variable pair rescanned the
+        // whole source |dst| x |src| times, which took seconds on large particle shaders.
+        // The order of the checks matches the old passes: vec2 from vec3, vec2 from vec4,
+        // then vec3 from vec4. An appended swizzle cannot create another match.
+        {
+            static const std::regex assignment(R"(\b(\w+)\s*=\s*(\w+)\s*;)");
+            const auto swizzleFor = [&](const std::string& d, const std::string& s) -> const char* {
+                if (d == s) return nullptr;
+                if (vec2_vars.count(d) && (vec3_vars.count(s) || vec4_vars.count(s))) return "xy";
+                if (vec3_vars.count(d) && vec4_vars.count(s)) return "xyz";
+                return nullptr;
+            };
+            std::string fixed;
+            fixed.reserve(result.size());
+            auto copied = result.cbegin();
+            for (auto it = std::sregex_iterator(result.cbegin(), result.cend(), assignment);
+                 it != std::sregex_iterator();
+                 ++it) {
+                const auto& match   = *it;
+                const auto  d       = match[1].str();
+                const auto  s       = match[2].str();
+                const char* swizzle = swizzleFor(d, s);
+                if (swizzle == nullptr) continue;
+                fixed.append(copied, match[0].first);
+                fixed += d + " = " + s + "." + swizzle + ";";
+                copied = match[0].second;
             }
-        };
-
-        fixTrunc(vec2_vars, vec3_vars, "xy");
-        fixTrunc(vec2_vars, vec4_vars, "xy");
-        fixTrunc(vec3_vars, vec4_vars, "xyz");
+            fixed.append(copied, result.cend());
+            result = std::move(fixed);
+        }
 
         // A vec2 constructor may have a scalar swizzle after its closing parenthesis.
         // Only handle a terminal vec2 operand; following arithmetic may change its type.
@@ -902,9 +916,20 @@ inline std::string FixImplicitConversions(const std::string& src, ShaderType sta
              it != std::sregex_iterator();
              ++it)
             non_vector_vars.insert((*it)[1].str());
+        // One scan finds the names used as "name op vec2(" at all; only those need the
+        // per-name search below (one regex search per vec3/vec4 variable was slow on
+        // large shaders). The ".xy" it inserts follows a '.', which the search skips.
+        std::set<std::string> operand_names;
+        {
+            static const std::regex any_operand(R"(\b(\w+)\s*[-+*/]\s*\(*\s*vec2\s*\()");
+            for (auto it = std::sregex_iterator(result.cbegin(), result.cend(), any_operand);
+                 it != std::sregex_iterator();
+                 ++it)
+                operand_names.insert((*it)[1].str());
+        }
         for (const auto* vars : { &vec3_vars, &vec4_vars }) {
             for (const auto& name : *vars) {
-                if (non_vector_vars.count(name)) continue;
+                if (non_vector_vars.count(name) || ! operand_names.count(name)) continue;
                 const std::regex operand("\\b(" + name + R"()(\s*[-+*/]\s*)(\(*\s*vec2\s*\())");
                 usize            pos = 0;
                 std::smatch      match;

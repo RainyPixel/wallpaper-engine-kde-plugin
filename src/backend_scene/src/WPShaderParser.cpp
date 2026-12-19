@@ -1082,15 +1082,42 @@ void SaveShaderToFile(std::span<const ShaderCode> codes, fs::IBinaryStreamW& fil
 std::string WPShaderParser::PreShaderSrc(fs::VFS& vfs, const std::string& src,
                                          WPShaderInfo*                       pWPShaderInfo,
                                          const std::vector<WPShaderTexInfo>& texinfos) {
-    std::string            newsrc(src);
-    std::string::size_type pos = 0;
-    std::string            include;
-    while (pos = src.find("#include", pos), pos != std::string::npos) {
-        auto begin = pos;
-        pos        = src.find_first_of('\n', pos);
-        if (pos == std::string::npos) pos = src.size();
-        newsrc.replace(begin, pos - begin, pos - begin, ' ');
-        include.append(src.substr(begin, pos - begin) + "\n");
+    // Top-level #include lines are hoisted to a safe insert position (old behaviour).
+    // #include lines inside #if/#ifdef/#ifndef blocks are expanded in place instead:
+    // hoisting them out of their conditional block breaks shaders that define macros
+    // the include depends on in the same block (e.g. SOFTBLEND_DEPTH_SAMPLER before
+    // common_softblending.h in newer Wallpaper Engine assets).
+    std::string newsrc;
+    std::string include;
+    int         ifDepth = 0;
+    usize       lineBegin = 0;
+    while (lineBegin < src.size()) {
+        usize lineEnd = src.find_first_of('\n', lineBegin);
+        if (lineEnd == std::string::npos) lineEnd = src.size();
+        const std::string line = src.substr(lineBegin, lineEnd - lineBegin);
+
+        const usize first   = line.find_first_not_of(" \t");
+        const std::string_view directive =
+            first == std::string::npos ? std::string_view {} : std::string_view(line).substr(first);
+        auto starts = [&directive](std::string_view p) {
+            return directive.substr(0, p.size()) == p;
+        };
+
+        if (starts("#include")) {
+            if (ifDepth > 0) {
+                newsrc.append(LoadGlslInclude(vfs, line + "\n"));
+            } else {
+                include.append(line + "\n");
+                newsrc.append(line.size(), ' ');
+                newsrc.push_back('\n');
+            }
+        } else {
+            if (starts("#if")) ifDepth++; // #if, #ifdef, #ifndef
+            else if (starts("#endif") && ifDepth > 0) ifDepth--;
+            newsrc.append(line);
+            newsrc.push_back('\n');
+        }
+        lineBegin = lineEnd + 1;
     }
     include = LoadGlslInclude(vfs, include);
 
@@ -1130,6 +1157,14 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
     (void)texs;
     codes.clear();
     if (units.empty()) return false;
+
+    // Soft blending samples _rt_FullDepthBuffer, which this renderer does not provide.
+    // Disable it so particles still render (with hard edges against geometry).
+    if (auto it = shader_info->combos.find("SOFTBLENDING");
+        it != shader_info->combos.end() && it->second != "0") {
+        LOG_INFO("SOFTBLENDING not supported (no depth buffer), disabling");
+        it->second = "0";
+    }
 
     for (auto& unit : units) {
         if (! Preprocess(unit, shader_info->combos)) return false;

@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <regex>
 #include "Core/StringHelper.hpp"
 #include "Utils/Sha.hpp"
 #include "Core/MapSet.hpp"
@@ -88,9 +90,86 @@ getTargetVersion(glslang::EShTargetClientVersion ClientVersion) {
     return TargetVersion;
 }
 
+// Wallpaper Engine shaders are written against HLSL-like rules, where a scalar is
+// implicitly splatted to a vector ("vec2 v = 1.0;"). GLSL rejects that with
+// "'=' : cannot convert from '<scalar>' to '<N>-component vector of <T>'".
+// Rewrite the right-hand side of each reported line as an explicit constructor
+// ("vec2 v = vec2(1.0);"), which is what HLSL does implicitly.
+// Returns true if at least one line was changed.
+inline bool fixScalarToVectorAssign(std::string& src, const char* infoLog) {
+    static const std::regex reErr(
+        R"(ERROR: \d+:(\d+): '=' :\s+cannot convert from '[^']*\b(?:float|int|uint|bool)' to '[^']*\b([234])-component vector of (float|int|uint|bool)')");
+    bool        changed = false;
+    std::string log(infoLog ? infoLog : "");
+    for (auto it = std::sregex_iterator(log.begin(), log.end(), reErr); it != std::sregex_iterator();
+         ++it) {
+        const usize lineNo = (usize)std::stoul((*it)[1].str());
+        const auto  n      = (*it)[2].str();
+        const auto  base   = (*it)[3].str();
+        const std::string ctor =
+            (base == "float" ? "" : base == "int" ? "i" : base == "uint" ? "u" : "b") +
+            std::string("vec") + n;
+
+        // locate the line (1-based)
+        usize begin = 0;
+        for (usize l = 1; l < lineNo && begin != std::string::npos; l++) {
+            begin = src.find('\n', begin);
+            if (begin != std::string::npos) begin++;
+        }
+        if (begin == std::string::npos) continue;
+        usize end = src.find('\n', begin);
+        if (end == std::string::npos) end = src.size();
+        std::string line = src.substr(begin, end - begin);
+
+        // first plain '=' (not ==, <=, >=, !=, +=, ...)
+        usize eq = std::string::npos;
+        for (usize i = 0; i < line.size(); i++) {
+            if (line[i] != '=') continue;
+            const char prev = i > 0 ? line[i - 1] : ' ';
+            const char next = i + 1 < line.size() ? line[i + 1] : ' ';
+            if (next == '=' || std::string_view("=<>!+-*/%&|^").find(prev) != std::string_view::npos)
+                continue;
+            eq = i;
+            break;
+        }
+        const usize semi = eq == std::string::npos ? eq : line.find(';', eq);
+        if (semi == std::string::npos) continue;
+
+        line = line.substr(0, eq + 1) + " " + ctor + "(" + line.substr(eq + 1, semi - eq - 1) +
+               ")" + line.substr(semi);
+        src.replace(begin, end - begin, line);
+        changed = true;
+    }
+    return changed;
+}
+
 inline bool parse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessages emsg,
-                  glslang::TShader& shader) {
-    auto* data   = unit.src.c_str();
+                  glslang::TShader& shader, std::string& fixedSrc) {
+    fixedSrc = unit.src;
+    if (! opt.hlsl) {
+        // dry-run parses to apply HLSL-compat fixes; the real parse happens below
+        for (int attempt = 0; attempt < 8; attempt++) {
+            glslang::TShader probe(unit.stage);
+            const char*      probeData = fixedSrc.c_str();
+            const auto       client    = getClient(opt.client_ver);
+            probe.setStrings(&probeData, 1);
+            probe.setEnvInput(glslang::EShSourceGlsl, unit.stage, client, ClientInputSemanticsVersion);
+            probe.setEnvClient(client, opt.client_ver);
+            probe.setEnvTarget(glslang::EShTargetLanguage::EShTargetSpv,
+                               getTargetVersion(opt.client_ver));
+            if (opt.auto_map_locations) probe.setAutoMapLocations(true);
+            if (opt.auto_map_bindings) probe.setAutoMapBindings(true);
+            if (opt.relaxed_rules_vulkan) {
+                probe.setGlobalUniformBinding(opt.global_uniform_binding);
+                probe.setEnvInputVulkanRulesRelaxed();
+            }
+            TBuiltInResource res = DefaultTBuiltInResource;
+            if (probe.parse(&res, 110, false, emsg)) break;
+            if (! fixScalarToVectorAssign(fixedSrc, probe.getInfoLog())) break;
+            LOG_INFO("shader: applied HLSL scalar-to-vector fix, retrying");
+        }
+    }
+    auto* data   = fixedSrc.c_str();
     auto  client = getClient(opt.client_ver);
     shader.setStrings(&data, 1);
     shader.setEnvInput(opt.hlsl ? glslang::EShSourceHlsl : glslang::EShSourceGlsl,
@@ -108,7 +187,7 @@ inline bool parse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessa
     const int        default_ver = 110; // 100 for es, 110 for desktop
     TBuiltInResource resource    = DefaultTBuiltInResource;
     if (! shader.parse(&resource, default_ver, false, emsg)) {
-        std::string tmp_name = logToTmpfileWithSha1(unit.src, "%s", unit.src.c_str());
+        std::string tmp_name = logToTmpfileWithSha1(fixedSrc, "%s", fixedSrc.c_str());
         LOG_INFO("--- shader compile failed ---");
         LOG_ERROR("shader source is at %s", tmp_name.c_str());
         LOG_ERROR("glslang(parse): %s", shader.getInfoLog());
@@ -422,10 +501,13 @@ bool wallpaper::vulkan::CompileAndLinkShaderUnits(std::span<const ShaderCompUnit
     EShMessages       emsg;
     SetMessageOptions(opt, emsg);
     std::vector<std::unique_ptr<glslang::TShader>> shaders;
+    // keep (possibly fixed) sources alive for as long as the shaders/program
+    std::vector<std::string> srcs(compUnits.size());
+    usize                    srcIdx = 0;
     for (auto& unit : compUnits) {
         shaders.emplace_back(std::make_unique<glslang::TShader>(unit.stage));
         auto& shader = *(shaders.back());
-        if (! parse(unit, opt, emsg, shader)) return false;
+        if (! parse(unit, opt, emsg, shader, srcs[srcIdx++])) return false;
         program.addShader(&shader);
     }
 

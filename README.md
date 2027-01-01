@@ -32,6 +32,21 @@ yay -S wallpaper-engine-kde-plugin-git
 paru -S wallpaper-engine-kde-plugin-git
 ```
 
+### Ubuntu 26.04 (amd64)
+
+Each successful branch push gets its own **pre-release** in the repository's **Releases** tab,
+with the `.deb` under **Assets**. No version tag is needed, and these builds are not marked as
+the latest stable release. You can also download the
+`wallpaper-engine-kde-plugin-ubuntu-26.04-amd64` artifact from the **Build** workflow in **Actions**.
+
+Install the downloaded package:
+
+```sh
+sudo apt install ./wallpaper-engine-kde-plugin_*_amd64.deb
+```
+
+Log out and back in, then follow [Activate in Plasma](#activate-in-plasma).
+
 ### Fedora / rpm-ostree / Bazzite (RPM)
 
 A prebuilt RPM from February 2026 is available from

@@ -133,6 +133,132 @@ jobs:
           ctest --test-dir build --output-on-failure
           ctest --test-dir build -R qml_tests --no-tests=error --output-on-failure
 
+  build-ubuntu-deb:
+    name: Debian package — Ubuntu 26.04 (amd64)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake ninja-build pkg-config extra-cmake-modules \
+            libplasma-dev libkf6coreaddons-dev libkf6config-dev libkf6package-dev \
+            qt6-base-private-dev qt6-declarative-dev qt6-webchannel-dev \
+            libvulkan-dev liblz4-dev libfreetype-dev libpulse-dev libmpv-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout submodules
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git -c http.version=HTTP/1.1 submodule update --init --recursive --depth 1 --jobs 5
+
+      - name: Build and stage plugin
+        run: |
+          triplet=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_QMLDIR="lib/$triplet/qt6/qml"
+          cmake --build build --parallel "$(nproc)"
+          DESTDIR="$PWD/build/deb-root" cmake --install build
+
+      - name: Create and verify Debian package
+        run: |
+          package=wallpaper-engine-kde-plugin
+          triplet=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          arch=$(dpkg --print-architecture)
+          commit=$(git rev-parse --short=12 HEAD)
+          date=$(git show -s --format=%cs HEAD | tr -d -)
+          version="0~git${date}.${commit}-1"
+          stage="$PWD/build/deb-root"
+          plugin="$stage/usr/lib/$triplet/qt6/qml/com/github/catsout/wallpaperEngineKde/libWallpaperEngineKde.so"
+          test -f "$plugin"
+          test -f "$stage/usr/share/plasma/wallpapers/com.github.catsout.wallpaperEngineKde/metadata.json"
+
+          mkdir -p build/dpkg-work/debian "$stage/DEBIAN" "$stage/usr/share/doc/$package"
+          install -m 644 LICENSE "$stage/usr/share/doc/$package/copyright"
+          printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$package" "$package" \
+            > build/dpkg-work/debian/control
+          native_deps=$(cd build/dpkg-work; dpkg-shlibdeps -O "$plugin")
+          qml_deps="qml6-module-qt5compat-graphicaleffects, qml6-module-qtmultimedia, qml6-module-qtquick-dialogs, qml6-module-qtquick-controls, qml6-module-qtquick-layouts, qml6-module-qtwebchannel, qml6-module-qtwebengine"
+          kde_deps="qml6-module-org-kde-kcmutils, qml6-module-org-kde-kirigami, qml6-module-org-kde-kquickcontrolsaddons, qml6-module-org-kde-plasma-plasma5support"
+          cat > "$stage/DEBIAN/control" <<EOF
+          Package: $package
+          Version: $version
+          Architecture: $arch
+          Section: kde
+          Priority: optional
+          Maintainer: RainyPixel <noreply@github.com>
+          Installed-Size: $(du -sk "$stage" | cut -f1)
+          Depends: ${native_deps#shlibs:Depends=}, plasma-workspace (>= 4:6.6), gstreamer1.0-libav, $qml_deps, $kde_deps
+          Homepage: https://github.com/RainyPixel/wallpaper-engine-kde-plugin
+          Description: Wallpaper Engine wallpaper plugin for KDE Plasma 6
+           Integrates supported Steam Workshop wallpapers with Plasma's wallpaper settings.
+          EOF
+
+          deb="$PWD/build/${package}_${version}_${arch}.deb"
+          dpkg-deb --root-owner-group --build "$stage" "$deb"
+          apt-get --simulate install "$deb"
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: wallpaper-engine-kde-plugin-ubuntu-26.04-amd64
+          path: build/*.deb
+          if-no-files-found: error
+
+  publish-ubuntu-prerelease:
+    name: Publish Ubuntu Debian package as a prerelease
+    if: github.event_name == 'push' && github.ref_type == 'branch' && !github.event.deleted
+    needs: build-ubuntu-deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: wallpaper-engine-kde-plugin-ubuntu-26.04-amd64
+          path: deb
+
+      - name: Publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          assets=(deb/*.deb)
+          if [[ "${#assets[@]}" != 1 ]]; then
+            echo "::error::Expected exactly one Debian package"
+            exit 1
+          fi
+
+          tag="ci-ubuntu-26.04-$GITHUB_RUN_ID"
+          title="Ubuntu 26.04 nightly — $GITHUB_REF_NAME (${GITHUB_SHA:0:12})"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if prerelease=$(gh release view "$tag" --json isPrerelease --jq .isPrerelease); then
+            if [[ "$prerelease" != true ]]; then
+              echo "::error::Refusing to modify a stable release: $tag"
+              exit 1
+            fi
+            gh release upload "$tag" "${assets[0]}" --clobber
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          else
+            gh release create "$tag" "${assets[0]}" --target "$GITHUB_SHA" \
+              --prerelease --latest=false --title "$title" \
+              --notes "Ubuntu 26.04 amd64 build of \`$GITHUB_SHA\` ([workflow run]($run_url))."
+          fi
+
   # ── Hyprland host (separate CMake project, no KDE dependencies) ───────────
   build-hyprland:
     name: Hyprland host build and unit tests
